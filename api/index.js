@@ -1749,3 +1749,5 @@ async function traiterMessageEntrant(msg) {
 demarrerExpressSend();
 
 module.exports = { setTransport, traiterMessageEntrant, traiterFile, envoyerRappels, traiterExpressSend };
+const URL_PUBLIQUE = process.env.RENDER_EXTERNAL_URL;
+if (URL_PUBLIQUE) setInterval(() => fetch(URL_PUBLIQUE).catch(() => {}), 10 * 60 * 1000);
