@@ -3,6 +3,7 @@
 
 const http = require("http");
 const qrcode = require("qrcode-terminal");
+const QRCode = require("qrcode");
 const pino = require("pino");
 const { getFirestore } = require("firebase-admin/firestore");
 
@@ -73,10 +74,8 @@ async function utiliserAuthFirestore(b) {
 
 let sock = null;
 let pret = false;
-let dernierQr = null;      // dernier QR reçu (affiché sur la page /qr)
-let echecs = 0;            // nombre de fermetures consécutives (pour le délai de reconnexion)
-let pairingDemande = false;
-const NUMERO_PAIRING = String(process.env.PAIRING_NUMBER || "").replace(/\D/g, ""); // ex : 2250719480884
+let dernierQR = null;
+let dernierEtatOk = Date.now();
 
 function versJid(to) {
   const s = String(to);
@@ -164,39 +163,6 @@ setInterval(async () => {
 }, 20000);
 
 // ===============================
-// VERSION WHATSAPP : lue en direct (une version trop ancienne donne l'erreur 405 "client_too_old")
-// ===============================
-
-const VERSION_SECOURS = [2, 3000, 1043857760]; // dernier recours, à mettre à jour si le 405 revient
-
-async function versionWhatsApp(b) {
-  // 1) Version réellement attendue par WhatsApp Web
-  try {
-    const r = await fetch("https://web.whatsapp.com/sw.js", {
-      headers: {
-        "sec-fetch-site": "none",
-        "user-agent":
-          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-      },
-      signal: AbortSignal.timeout(10000)
-    });
-    const m = (await r.text()).match(/\\?"client_revision\\?":\s*(\d+)/);
-    if (m) return [2, 3000, Number(m[1])];
-  } catch (e) {
-    console.error("Version WhatsApp Web illisible :", e.message);
-  }
-
-  // 2) Version publiée dans le dépôt Baileys
-  try {
-    const { version } = await b.fetchLatestBaileysVersion();
-    if (Array.isArray(version)) return version;
-  } catch (e) {}
-
-  // 3) Valeur de secours
-  return VERSION_SECOURS;
-}
-
-// ===============================
 // CONNEXION BAILEYS
 // ===============================
 
@@ -204,15 +170,17 @@ async function demarrer() {
   const baileys = await import("@whiskeysockets/baileys");
   const makeWASocket =
     baileys.makeWASocket || (baileys.default && baileys.default.default) || baileys.default;
-  const { DisconnectReason } = baileys;
-
-  const { state, saveCreds } = await utiliserAuthFirestore(baileys);
-  const version = await versionWhatsApp(baileys);
-  console.log("Version WhatsApp utilisée :", version.join("."));
+  const { DisconnectReason, fetchLatestBaileysVersion } = baileys;
 
   if (sock) {
-    try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {}
+    try {
+      sock.ev.removeAllListeners();
+      sock.end(undefined);
+    } catch (e) {}
   }
+
+  const { state, saveCreds } = await utiliserAuthFirestore(baileys);
+  const { version } = await fetchLatestBaileysVersion();
 
   sock = makeWASocket({
     version,
@@ -227,25 +195,16 @@ async function demarrer() {
 
   sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      dernierQr = qr;
-
-      if (NUMERO_PAIRING && !pairingDemande) {
-        // Connexion par code (plus fiable que le QR dans les logs Render)
-        pairingDemande = true;
-        sock
-          .requestPairingCode(NUMERO_PAIRING)
-          .then(c => console.log("\nCODE DE JUMELAGE :", c, "\nWhatsApp > Appareils connectés > Connecter avec le numéro de téléphone\n"))
-          .catch(e => { pairingDemande = false; console.error("Code de jumelage :", e.message); });
-      } else if (!NUMERO_PAIRING) {
-        console.log("\nScannez ce QR (ou ouvrez /qr sur l'URL du service) :\n");
-        qrcode.generate(qr, { small: true });
-      }
+      dernierQR = qr;
+      console.log("QR prêt : ouvrez /qr dans votre navigateur");
+      console.log("\nScannez ce QR avec WhatsApp > Appareils connectés :\n");
+      qrcode.generate(qr, { small: true });
     }
 
     if (connection === "open") {
       pret = true;
-      echecs = 0;
-      dernierQr = null;
+      dernierEtatOk = Date.now();
+      dernierQR = null;
       console.log("WhatsApp connecté ✅");
       demarrerFile();
     }
@@ -264,20 +223,16 @@ async function demarrer() {
         return;
       }
 
-      echecs++;
-      const delai = Math.min(3000 * echecs, 60000);
-
-      if (code === 405) {
+      if (code === DisconnectReason.connectionReplaced) {
         console.error(
-          "Erreur 405 : WhatsApp refuse la connexion. Causes probables : session corrompue " +
-            "(lancez 'node reset-session.js' puis rescannez) ou adresse IP du serveur refusée " +
-            "(faites le jumelage en local avec 'node local.js')."
+          "Session ouverte ailleurs (un autre serveur utilise la même session). " +
+            "Arrêtez l'autre instance."
         );
+        return;
       }
 
-      console.log("Connexion fermée (code", code, "), reconnexion dans", Math.round(delai / 1000), "s…");
-      pairingDemande = false;
-      setTimeout(() => demarrer().catch(e => console.error(e)), delai);
+      console.log("Connexion fermée (code", code, "), reconnexion dans 3 s…");
+      setTimeout(() => demarrer().catch(e => console.error(e)), 3000);
     }
   });
 
@@ -300,9 +255,8 @@ async function demarrer() {
         await bot.traiterMessageEntrant({
           id: m.key.id,
           from,
-          type: texte ? "text" : (m.message.audioMessage ? "audio" : "autre"),
-          text: { body: texte },
-          pushName: m.pushName || null
+          type: texte ? "text" : "autre",
+          text: { body: texte }
         });
       } catch (e) {
         console.error("Erreur message :", e.message);
@@ -314,39 +268,52 @@ async function demarrer() {
 // Petit serveur HTTP : Render en a besoin, et un service de ping peut le réveiller
 http
   .createServer(async (req, res) => {
-    if (req.url && req.url.startsWith("/qr")) {
-      if (pret) {
-        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-        return res.end("WhatsApp est déjà connecté ✅");
-      }
-      if (!dernierQr) {
-        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", Refresh: "3" });
-        return res.end("QR pas encore prêt, la page se rafraîchit…");
-      }
-      try {
-        const img = await require("qrcode").toDataURL(dernierQr, { width: 320, margin: 2 });
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Refresh: "15" });
+    if (req.url.split("?")[0] === "/qr") {
+      if (!dernierQR) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         return res.end(
-          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
-          `<body style="font-family:sans-serif;text-align:center;padding:24px">` +
-          `<h2>Scannez avec WhatsApp</h2><p>Appareils connectés › Connecter un appareil</p>` +
-          `<img src="${img}" alt="QR"></body>`
+          pret
+            ? "<h3>WhatsApp déjà connecté ✅</h3>"
+            : '<meta http-equiv="refresh" content="5"><h3>Pas de QR pour le moment, la page se rafraîchit…</h3>'
         );
-      } catch (e) {
-        res.writeHead(500);
-        return res.end("Erreur QR");
       }
+      const img = await QRCode.toDataURL(dernierQR, { width: 320 });
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(
+        '<meta http-equiv="refresh" content="15"><h3>Scannez avec WhatsApp > Appareils connectés</h3><img src="' + img + '">'
+      );
     }
-
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     res.end(pret ? "Groupe Express : WhatsApp connecté" : "Groupe Express : connexion en cours");
   })
   .listen(process.env.PORT || 3000);
 
-// Évite que Render endorme le service
-if (process.env.RENDER_EXTERNAL_URL) {
-  setInterval(() => fetch(process.env.RENDER_EXTERNAL_URL).catch(() => {}), 10 * 60 * 1000);
+// ===============================
+// ANTI-VEILLE ET REDÉMARRAGE AUTOMATIQUE
+// ===============================
+
+// Render fournit RENDER_EXTERNAL_URL : le service s'appelle lui-même
+// toutes les 4 minutes pour ne pas être mis en veille (plan gratuit : 15 min).
+const URL_PUBLIQUE = process.env.RENDER_EXTERNAL_URL;
+if (URL_PUBLIQUE) {
+  setInterval(() => {
+    fetch(URL_PUBLIQUE).catch(e => console.error("Ping :", e.message));
+  }, 4 * 60 * 1000);
 }
+
+// Si WhatsApp reste déconnecté plus de 5 minutes (hors attente de QR),
+// on quitte : Render relance le service, qui reprend la session dans Firestore.
+setInterval(() => {
+  if (pret) {
+    dernierEtatOk = Date.now();
+    return;
+  }
+  if (dernierQR) return; // en attente d'un scan, on ne coupe pas
+  if (Date.now() - dernierEtatOk > 5 * 60 * 1000) {
+    console.error("WhatsApp déconnecté depuis plus de 5 min : redémarrage.");
+    process.exit(1);
+  }
+}, 60 * 1000);
 
 demarrer().catch(e => {
   console.error("Démarrage impossible :", e);
