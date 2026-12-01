@@ -165,14 +165,41 @@ setInterval(async () => {
 // CONNEXION BAILEYS
 // ===============================
 
+const VERSION_SECOURS = [2, 3000, 1043857760];
+
+async function versionWhatsApp(b) {
+  try {
+    const r = await fetch("https://web.whatsapp.com/sw.js", {
+      headers: {
+        "sec-fetch-site": "none",
+        "user-agent":
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    const m = (await r.text()).match(/\\?"client_revision\\?":\s*(\d+)/);
+    if (m) return [2, 3000, Number(m[1])];
+  } catch (e) {
+    console.error("Version WhatsApp Web illisible :", e.message);
+  }
+
+  try {
+    const { version } = await b.fetchLatestBaileysVersion();
+    if (Array.isArray(version)) return version;
+  } catch (e) {}
+
+  return VERSION_SECOURS;
+}
+
 async function demarrer() {
   const baileys = await import("@whiskeysockets/baileys");
   const makeWASocket =
     baileys.makeWASocket || (baileys.default && baileys.default.default) || baileys.default;
-  const { DisconnectReason, fetchLatestBaileysVersion } = baileys;
+  const { DisconnectReason } = baileys;
 
   const { state, saveCreds } = await utiliserAuthFirestore(baileys);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await versionWhatsApp(baileys);
+  console.log("Version WhatsApp utilisée :", version.join("."));
 
   if (sock) {
     try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {}
