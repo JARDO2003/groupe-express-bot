@@ -1,5 +1,4 @@
 // index.js : connexion WhatsApp (Baileys) pour le bot Groupe Express
-// Ce fichier remplace le webhook Meta. Votre logique reste dans bot.js.
 
 const http = require("http");
 const qrcode = require("qrcode-terminal");
@@ -14,8 +13,7 @@ const FUSEAU = "Africa/Abidjan";
 process.on("unhandledRejection", e => console.error("Erreur non gérée :", e));
 
 // ===============================
-// SESSION WHATSAPP STOCKÉE DANS FIRESTORE
-// (collection "baileys_auth" : la session survit aux redémarrages de Render)
+// SESSION WHATSAPP STOCKÉE DANS FIRESTORE (collection "baileys_auth")
 // ===============================
 
 async function utiliserAuthFirestore(b) {
@@ -68,11 +66,15 @@ async function utiliserAuthFirestore(b) {
 }
 
 // ===============================
-// ENVOI : file d'attente avec petits délais (limite le risque de bannissement)
+// ENVOI : file d'attente avec petits délais
 // ===============================
 
 let sock = null;
 let pret = false;
+let dernierQr = null;
+let echecs = 0;
+let pairingDemande = false;
+const NUMERO_PAIRING = String(process.env.PAIRING_NUMBER || "").replace(/\D/g, "");
 
 function versJid(to) {
   const s = String(to);
@@ -109,7 +111,7 @@ bot.setTransport({
 });
 
 // ===============================
-// FILE D'ENVOIS DE LA PAGE ADMIN (Firestore -> WhatsApp)
+// FILE D'ENVOIS DE LA PAGE ADMIN
 // ===============================
 
 let ecouteFile = false;
@@ -172,6 +174,10 @@ async function demarrer() {
   const { state, saveCreds } = await utiliserAuthFirestore(baileys);
   const { version } = await fetchLatestBaileysVersion();
 
+  if (sock) {
+    try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {}
+  }
+
   sock = makeWASocket({
     version,
     auth: state,
@@ -185,12 +191,24 @@ async function demarrer() {
 
   sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log("\nScannez ce QR avec WhatsApp > Appareils connectés :\n");
-      qrcode.generate(qr, { small: true });
+      dernierQr = qr;
+
+      if (NUMERO_PAIRING && !pairingDemande) {
+        pairingDemande = true;
+        sock
+          .requestPairingCode(NUMERO_PAIRING)
+          .then(c => console.log("\nCODE DE JUMELAGE :", c, "\nWhatsApp > Appareils connectés > Connecter avec le numéro de téléphone\n"))
+          .catch(e => { pairingDemande = false; console.error("Code de jumelage :", e.message); });
+      } else if (!NUMERO_PAIRING) {
+        console.log("\nScannez ce QR (ou ouvrez /qr sur l'URL du service) :\n");
+        qrcode.generate(qr, { small: true });
+      }
     }
 
     if (connection === "open") {
       pret = true;
+      echecs = 0;
+      dernierQr = null;
       console.log("WhatsApp connecté ✅");
       demarrerFile();
     }
@@ -209,8 +227,19 @@ async function demarrer() {
         return;
       }
 
-      console.log("Connexion fermée (code", code, "), reconnexion dans 3 s…");
-      setTimeout(() => demarrer().catch(e => console.error(e)), 3000);
+      echecs++;
+      const delai = Math.min(3000 * echecs, 60000);
+
+      if (code === 405) {
+        console.error(
+          "Erreur 405 : WhatsApp refuse la connexion. Causes probables : session corrompue " +
+            "(supprimez la collection baileys_auth dans Firestore) ou adresse IP du serveur refusée."
+        );
+      }
+
+      console.log("Connexion fermée (code", code, "), reconnexion dans", Math.round(delai / 1000), "s…");
+      pairingDemande = false;
+      setTimeout(() => demarrer().catch(e => console.error(e)), delai);
     }
   });
 
@@ -222,7 +251,6 @@ async function demarrer() {
         if (!m.message || m.key.fromMe) continue;
 
         const from = m.key.remoteJid || "";
-        // On ignore les groupes, les statuts et les diffusions
         if (!/@(s\.whatsapp\.net|lid)$/.test(from)) continue;
 
         const texte =
@@ -233,8 +261,9 @@ async function demarrer() {
         await bot.traiterMessageEntrant({
           id: m.key.id,
           from,
-          type: texte ? "text" : "autre",
-          text: { body: texte }
+          type: texte ? "text" : (m.message.audioMessage ? "audio" : "autre"),
+          text: { body: texte },
+          pushName: m.pushName || null
         });
       } catch (e) {
         console.error("Erreur message :", e.message);
@@ -243,13 +272,42 @@ async function demarrer() {
   });
 }
 
-// Petit serveur HTTP : Render en a besoin, et un service de ping peut le réveiller
+// Serveur HTTP : Render en a besoin, et la page /qr affiche le QR
 http
-  .createServer((req, res) => {
+  .createServer(async (req, res) => {
+    if (req.url && req.url.startsWith("/qr")) {
+      if (pret) {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        return res.end("WhatsApp est déjà connecté ✅");
+      }
+      if (!dernierQr) {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", Refresh: "3" });
+        return res.end("QR pas encore prêt, la page se rafraîchit…");
+      }
+      try {
+        const img = await require("qrcode").toDataURL(dernierQr, { width: 320, margin: 2 });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", Refresh: "15" });
+        return res.end(
+          `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<body style="font-family:sans-serif;text-align:center;padding:24px">` +
+          `<h2>Scannez avec WhatsApp</h2><p>Appareils connectés › Connecter un appareil</p>` +
+          `<img src="${img}" alt="QR"></body>`
+        );
+      } catch (e) {
+        res.writeHead(500);
+        return res.end("Erreur QR");
+      }
+    }
+
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     res.end(pret ? "Groupe Express : WhatsApp connecté" : "Groupe Express : connexion en cours");
   })
   .listen(process.env.PORT || 3000);
+
+// Évite que Render endorme le service
+if (process.env.RENDER_EXTERNAL_URL) {
+  setInterval(() => fetch(process.env.RENDER_EXTERNAL_URL).catch(() => {}), 10 * 60 * 1000);
+}
 
 demarrer().catch(e => {
   console.error("Démarrage impossible :", e);
