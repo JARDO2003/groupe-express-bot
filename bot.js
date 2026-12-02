@@ -1223,7 +1223,18 @@ async function avecReessais(fn, essais = 3, pause = 1500) {
 // LOGIQUE DE CONVERSATION
 // ===============================
 
-async function traiterMessage(from, texteBrut, meta = {}) {
+function avecDelai(promesse, ms, nom) {
+  return Promise.race([
+    promesse,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("délai dépassé : " + nom)), ms))
+  ]);
+}
+
+function traiterMessage(from, texteBrut, meta) {
+  return avecDelai(traiterMessageInterne(from, texteBrut, meta), 30000, "traitement du message");
+}
+
+async function traiterMessageInterne(from, texteBrut, meta = {}) {
   const texte = String(texteBrut || "").slice(0, MAX_MESSAGE);
 
   await chargerMenu();
@@ -1677,6 +1688,12 @@ function planifierExpress(delai = 3000) {
 }
 
 async function traiterExpressSend() {
+  if (transport && typeof transport.isReady === "function" && !transport.isReady()) {
+    expressPauseJusqua = Date.now() + 120000;
+    planifierExpress(120000);
+    return { traites: 0 };
+  }
+
   if (expressEnCours) {
     expressRelance = true;
     return { traites: 0 };
@@ -1772,7 +1789,7 @@ async function traiterExpressSend() {
 
       if (nonConnecte) {
         // WhatsApp pas prêt : on remet en file ; les fournisseurs déjà servis ne seront pas re-contactés
-        expressPauseJusqua = Date.now() + 20000;
+        expressPauseJusqua = Date.now() + 120000;
         await ref.update({ fournisseurEnvoi: "a_envoyer" });
         break;
       }
@@ -1903,7 +1920,20 @@ async function traiterMessageEntrant(msg) {
 
   if (tropDeMessages(from)) return;
 
-  if (!(await marquerTraite(msg.id))) return;
+  let nouveau;
+  try {
+    nouveau = await avecDelai(marquerTraite(msg.id), 10000, "Firestore");
+  } catch (e) {
+    console.error("Firestore indisponible :", e.message);
+    await avecReessais(() =>
+      sendWhatsApp(
+        from,
+        "Désolé, le service est momentanément indisponible 😅 Réessayez dans quelques minutes, ou appelez le service client au 0719480884."
+      )
+    ).catch(() => {});
+    return;
+  }
+  if (!nouveau) return;
 
   let reponse;
 
