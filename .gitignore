@@ -6,3 +6,7 @@ firebase-service-account.json
 node_modules
 .env
 node_modules
+cle.json
+local.js local.js
+patch_final.js
+index.js.bak
