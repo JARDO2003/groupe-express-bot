@@ -51,12 +51,65 @@ async function utiliserAuthFirestore(b) {
   const col = firestore.collection("baileys_auth");
 
   const cle = id => String(id).replace(/\//g, "__").replace(/:/g, "-");
-  const ecrire = (id, data) =>
-    col.doc(cle(id)).set({ v: JSON.stringify(data, BufferJSON.replacer) });
+  const cache = new Map();
+  const attente = new Map();
+  let minuteur = null;
+  let envoiEnCours = false;
+
   const lire = async id => {
-    const d = await col.doc(cle(id)).get();
-    return d.exists ? JSON.parse(d.data().v, BufferJSON.reviver) : null;
+    if (!cache.has(id)) {
+      const d = await col.doc(cle(id)).get();
+      cache.set(id, d.exists ? d.data().v : null);
+    }
+    const brut = cache.get(id);
+    return brut === null ? null : JSON.parse(brut, BufferJSON.reviver);
   };
+
+  async function vider() {
+    if (envoiEnCours || attente.size === 0) return;
+    envoiEnCours = true;
+    const lot = [...attente.entries()];
+    try {
+      for (let i = 0; i < lot.length; i += 400) {
+        const tranche = lot.slice(i, i + 400);
+        const ecriture = firestore.batch();
+        for (const [id, v] of tranche) {
+          const ref = col.doc(cle(id));
+          if (v === null) ecriture.delete(ref);
+          else ecriture.set(ref, { v });
+        }
+        await ecriture.commit();
+        for (const [id, v] of tranche) if (attente.get(id) === v) attente.delete(id);
+      }
+    } catch (e) {
+      console.error("Session non enregistrée (nouvel essai plus tard) :", e.message);
+    } finally {
+      envoiEnCours = false;
+    }
+  }
+
+  function planifier(delai) {
+    if (minuteur) return;
+    minuteur = setTimeout(async () => {
+      minuteur = null;
+      await vider();
+      if (attente.size) planifier(60000);
+    }, delai || 15000);
+  }
+
+  function mettre(id, valeur) {
+    const brut = valeur === null ? null : JSON.stringify(valeur, BufferJSON.replacer);
+    if (cache.has(id) && cache.get(id) === brut) return;
+    cache.set(id, brut);
+    attente.set(id, brut);
+    planifier();
+  }
+
+  process.once("SIGTERM", async () => {
+    clearTimeout(minuteur);
+    await Promise.race([vider(), new Promise(r => setTimeout(r, 8000))]);
+    process.exit(0);
+  });
 
   const creds = (await lire("creds")) || initAuthCreds();
 
@@ -68,7 +121,7 @@ async function utiliserAuthFirestore(b) {
           const data = {};
           await Promise.all(
             ids.map(async id => {
-              let v = await lire(`${type}-${id}`);
+              let v = await lire(type + "-" + id);
               if (type === "app-state-sync-key" && v) {
                 v = proto.Message.AppStateSyncKeyData.fromObject(v);
               }
@@ -78,20 +131,15 @@ async function utiliserAuthFirestore(b) {
           return data;
         },
         set: async data => {
-          const taches = [];
           for (const type in data) {
             for (const id in data[type]) {
-              const v = data[type][id];
-              taches.push(
-                v ? ecrire(`${type}-${id}`, v) : col.doc(cle(`${type}-${id}`)).delete()
-              );
+              mettre(type + "-" + id, data[type][id] || null);
             }
           }
-          await Promise.all(taches);
         }
       }
     },
-    saveCreds: () => ecrire("creds", creds)
+    saveCreds: async () => mettre("creds", creds)
   };
 }
 
@@ -119,6 +167,7 @@ function enFile(tache) {
 }
 
 bot.setTransport({
+  isReady: () => pret,
   sendText: (to, text) =>
     enFile(async () => {
       if (!sock || !pret) throw new Error("WhatsApp non connecté");
