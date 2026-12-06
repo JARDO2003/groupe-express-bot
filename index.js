@@ -352,7 +352,7 @@ async function demarrer() {
   sock = makeWASocket({
     version,
     auth: state,
-    logger: pino({ level: "silent" }),
+    logger: pino({ level: process.env.LOG_LEVEL || "error" }),
     browser: ["Groupe Express", "Chrome", "1.0"],
     markOnlineOnConnect: false,
     syncFullHistory: false,
@@ -410,7 +410,8 @@ async function demarrer() {
         delai = indiceVersion >= (versionsPossibles ? versionsPossibles.length : 0) ? 60000 : 3000;
         console.error("Erreur 405 : version refusée par WhatsApp, essai de la source suivante dans " + delai / 1000 + " s.");
       } else {
-        console.log("Connexion fermée (code", code, "), reconnexion dans", Math.round(delai / 1000), "s…");
+        console.log("Connexion fermée (code", code, "), reconnexion dans", Math.round(delai / 1000), "s…",
+          lastDisconnect && lastDisconnect.error ? "| raison : " + String(lastDisconnect.error.message).slice(0, 150) : "");
       }
 
       setTimeout(() => demarrer().catch(e => console.error(e)), delai);
@@ -418,6 +419,13 @@ async function demarrer() {
   });
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    for (const m of messages) {
+      console.log(
+        "Événement WhatsApp :", type, "de", m.key && m.key.remoteJid,
+        m.key && m.key.fromMe ? "(envoyé par moi)" : "",
+        m.message ? Object.keys(m.message)[0] : "SANS CONTENU (déchiffrement impossible)"
+      );
+    }
     if (type !== "notify") return;
 
     for (const m of messages) {
