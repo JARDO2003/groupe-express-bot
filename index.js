@@ -249,11 +249,87 @@ setInterval(async () => {
 
 let magasinSession = null; // créé une seule fois, partagé par toutes les reconnexions
 
+// ===============================
+// VERSION WHATSAPP : plusieurs sources ; après une erreur 405, la source suivante est essayée
+// ===============================
+
+const VERSION_SECOURS = [2, 3000, 1056665813];
+let versionsPossibles = null;
+let indiceVersion = 0;
+let versionActuelle = null;
+let versionEnregistree = false;
+let echecsConnexion = 0;
+
+function lireVersion(txt) {
+  const m = String(txt || "").match(/(\d+)\.(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+async function listeVersions(b) {
+  const liste = [];
+  const ajouter = (v, source) => {
+    if (v && !liste.some(x => x.v.join(".") === v.join("."))) liste.push({ v, source });
+  };
+
+  try {
+    const d = await firestore.collection("config").doc("waVersion").get();
+    if (d.exists && Date.now() - (d.data().maj || 0) < 2 * 24 * 3600 * 1000) {
+      ajouter(lireVersion(d.data().version), "dernière version acceptée");
+    }
+  } catch (e) {}
+
+  try {
+    const r = await fetch("https://web.whatsapp.com/sw.js", {
+      headers: {
+        "sec-fetch-site": "none",
+        "user-agent":
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    const m = (await r.text()).match(/\\?"client_revision\\?":\s*(\d+)/);
+    if (m) ajouter([2, 3000, Number(m[1])], "WhatsApp Web");
+    else console.error("WhatsApp Web n'a pas donné la version (HTTP " + r.status + ")");
+  } catch (e) {
+    console.error("Version WhatsApp Web illisible :", e.message);
+  }
+
+  try {
+    const r = await fetch("https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json", {
+      signal: AbortSignal.timeout(10000)
+    });
+    const j = await r.json();
+    ajouter(lireVersion(j.currentVersion), "liste wa-version");
+  } catch (e) {}
+
+  if (process.env.WA_VERSION) ajouter(lireVersion(process.env.WA_VERSION), "variable WA_VERSION");
+
+  try {
+    const { version } = await b.fetchLatestBaileysVersion();
+    if (Array.isArray(version)) ajouter(version, "dépôt Baileys");
+  } catch (e) {}
+
+  ajouter(VERSION_SECOURS, "valeur de secours");
+
+  return liste;
+}
+
+function versionAcceptee() {
+  echecsConnexion = 0;
+  if (versionEnregistree || !versionActuelle) return;
+  versionEnregistree = true;
+  firestore
+    .collection("config")
+    .doc("waVersion")
+    .set({ version: versionActuelle.v.join("."), maj: Date.now() })
+    .catch(() => {});
+}
+
 async function demarrer() {
   const baileys = await import("@whiskeysockets/baileys");
   const makeWASocket =
     baileys.makeWASocket || (baileys.default && baileys.default.default) || baileys.default;
-  const { DisconnectReason, fetchLatestBaileysVersion } = baileys;
+  const { DisconnectReason } = baileys;
 
   if (sock) {
     try {
@@ -264,7 +340,14 @@ async function demarrer() {
 
   if (!magasinSession) magasinSession = await utiliserAuthFirestore(baileys);
   const { state, saveCreds } = magasinSession;
-  const { version } = await fetchLatestBaileysVersion();
+  if (!versionsPossibles || indiceVersion >= versionsPossibles.length) {
+    versionsPossibles = await listeVersions(baileys);
+    indiceVersion = 0;
+  }
+  const choix = versionsPossibles[indiceVersion];
+  const version = choix.v;
+  versionActuelle = choix;
+  console.log("Version WhatsApp utilisée :", version.join("."), "(" + choix.source + ")");
 
   sock = makeWASocket({
     version,
@@ -282,6 +365,7 @@ async function demarrer() {
   sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
     if (qr) {
       dernierQR = qr;
+      versionAcceptee();
       console.log("QR prêt : ouvrez /qr dans votre navigateur");
       console.log("\nScannez ce QR avec WhatsApp > Appareils connectés :\n");
       qrcode.generate(qr, { small: true });
@@ -290,6 +374,7 @@ async function demarrer() {
     if (connection === "open") {
       pret = true;
       dernierEtatOk = Date.now();
+      versionAcceptee();
       dernierQR = null;
       console.log("WhatsApp connecté ✅");
       demarrerFile();
@@ -317,8 +402,18 @@ async function demarrer() {
         return;
       }
 
-      console.log("Connexion fermée (code", code, "), reconnexion dans 3 s…");
-      setTimeout(() => demarrer().catch(e => console.error(e)), 3000);
+      echecsConnexion++;
+      let delai = Math.min(3000 * echecsConnexion, 60000);
+
+      if (code === 405) {
+        indiceVersion++;
+        delai = indiceVersion >= (versionsPossibles ? versionsPossibles.length : 0) ? 60000 : 3000;
+        console.error("Erreur 405 : version refusée par WhatsApp, essai de la source suivante dans " + delai / 1000 + " s.");
+      } else {
+        console.log("Connexion fermée (code", code, "), reconnexion dans", Math.round(delai / 1000), "s…");
+      }
+
+      setTimeout(() => demarrer().catch(e => console.error(e)), delai);
     }
   });
 
