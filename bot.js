@@ -116,7 +116,17 @@ async function tousLesPlats() {
   return trierPlats(liste);
 }
 
+let menuCharge = 0;
+
+// Le menu est relu au plus une fois par minute (au lieu d'une fois par message)
 async function chargerMenu() {
+  if (PLATS.length && Date.now() - menuCharge < 60000) return PLATS;
+  const r = await chargerMenuDepuisBase();
+  menuCharge = Date.now();
+  return r;
+}
+
+async function chargerMenuDepuisBase() {
   const actifs = (await tousLesPlats()).filter(p => p.actif !== false);
   PLATS = actifs.map((p, i) => ({ ...p, lettre: etiquette(i) }));
   await chargerPromos();

@@ -54,10 +54,12 @@ async function utiliserAuthFirestore(b) {
 
   const cache = new Map();     // id -> valeur (null = absente)
   const enAttente = new Map(); // id -> valeur à écrire (null = supprimer)
+  const derniers = new Map();  // id -> dernière valeur écrite (texte) : une valeur identique n'est pas réécrite
   let minuteur = null;
 
   const lireBase = async id => {
     const d = await col.doc(cle(id)).get();
+    if (d.exists) derniers.set(id, d.data().v);
     return d.exists ? JSON.parse(d.data().v, BufferJSON.reviver) : null;
   };
 
@@ -95,6 +97,12 @@ async function utiliserAuthFirestore(b) {
   }
 
   function planifier(id, v) {
+    const brut = v === null ? null : JSON.stringify(v, BufferJSON.replacer);
+    if (derniers.has(id) && derniers.get(id) === brut) {
+      cache.set(id, v);
+      return; // rien n'a changé : aucune écriture
+    }
+    derniers.set(id, brut);
     cache.set(id, v);
     enAttente.set(id, v);
     if (!minuteur) minuteur = setTimeout(vider, 10000);
@@ -135,7 +143,8 @@ async function utiliserAuthFirestore(b) {
         }
       }
     },
-    saveCreds: async () => planifier("creds", creds)
+    saveCreds: async () => planifier("creds", creds),
+    vider
   };
 }
 
@@ -238,6 +247,8 @@ setInterval(async () => {
 // CONNEXION BAILEYS
 // ===============================
 
+let magasinSession = null; // créé une seule fois, partagé par toutes les reconnexions
+
 async function demarrer() {
   const baileys = await import("@whiskeysockets/baileys");
   const makeWASocket =
@@ -251,7 +262,8 @@ async function demarrer() {
     } catch (e) {}
   }
 
-  const { state, saveCreds } = await utiliserAuthFirestore(baileys);
+  if (!magasinSession) magasinSession = await utiliserAuthFirestore(baileys);
+  const { state, saveCreds } = magasinSession;
   const { version } = await fetchLatestBaileysVersion();
 
   sock = makeWASocket({
@@ -383,7 +395,10 @@ setInterval(() => {
   if (dernierQR) return; // en attente d'un scan, on ne coupe pas
   if (Date.now() - dernierEtatOk > 5 * 60 * 1000) {
     console.error("WhatsApp déconnecté depuis plus de 5 min : redémarrage.");
-    process.exit(1);
+    Promise.resolve(magasinSession && magasinSession.vider())
+      .catch(() => {})
+      .finally(() => process.exit(1));
+    return;
   }
 }, 60 * 1000);
 
