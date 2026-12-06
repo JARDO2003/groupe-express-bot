@@ -46,6 +46,19 @@ process.on("unhandledRejection", e => console.error("Erreur non gérée :", e));
 // (collection "baileys_auth" : la session survit aux redémarrages de Render)
 // ===============================
 
+async function viderCollectionSession() {
+  let total = 0;
+  for (;;) {
+    const snap = await firestore.collection("baileys_auth").limit(300).get();
+    if (snap.empty) break;
+    const lot = firestore.batch();
+    snap.docs.forEach(d => lot.delete(d.ref));
+    await lot.commit();
+    total += snap.size;
+  }
+  return total;
+}
+
 async function utiliserAuthFirestore(b) {
   const { BufferJSON, initAuthCreds, proto } = b;
   const col = firestore.collection("baileys_auth");
@@ -54,6 +67,7 @@ async function utiliserAuthFirestore(b) {
 
   const cache = new Map();     // id -> valeur (null = absente)
   const enAttente = new Map(); // id -> valeur à écrire (null = supprimer)
+  let bloque = false; // vrai pendant la réinitialisation : plus aucune écriture de session
   const derniers = new Map();  // id -> dernière valeur écrite (texte) : une valeur identique n'est pas réécrite
   let minuteur = null;
 
@@ -72,6 +86,7 @@ async function utiliserAuthFirestore(b) {
 
   // Écrit les clés par lots (une seule écriture par clé, la dernière valeur)
   async function vider() {
+    if (bloque) return;
     if (minuteur) { clearTimeout(minuteur); minuteur = null; }
     const lot = [...enAttente.entries()];
     enAttente.clear();
@@ -97,6 +112,7 @@ async function utiliserAuthFirestore(b) {
   }
 
   function planifier(id, v) {
+    if (bloque) return;
     const brut = v === null ? null : JSON.stringify(v, BufferJSON.replacer);
     if (derniers.has(id) && derniers.get(id) === brut) {
       cache.set(id, v);
@@ -144,7 +160,15 @@ async function utiliserAuthFirestore(b) {
       }
     },
     saveCreds: async () => planifier("creds", creds),
-    vider
+    vider,
+    effacer: async () => {
+      bloque = true;
+      if (minuteur) { clearTimeout(minuteur); minuteur = null; }
+      enAttente.clear();
+      cache.clear();
+      derniers.clear();
+      return viderCollectionSession();
+    }
   };
 }
 
@@ -456,6 +480,36 @@ async function demarrer() {
 
 // Petit serveur HTTP : Render en a besoin, et un service de ping peut le réveiller
 gestionnaire = (async (req, res) => {
+    if (req.url.split("?")[0] === "/reinitialiser") {
+      const attendue = process.env.RESET_KEY;
+      let fournie = null;
+      try { fournie = new URL(req.url, "http://localhost").searchParams.get("cle"); } catch (e) {}
+
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+
+      if (!attendue || fournie !== attendue) {
+        return res.end("<h3>Accès refusé</h3>");
+      }
+
+      try {
+        const n = await Promise.race([
+          magasinSession ? magasinSession.effacer() : viderCollectionSession(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("délai dépassé")), 25000))
+        ]);
+        console.log("Réinitialisation demandée : " + n + " documents de session supprimés. Redémarrage.");
+        res.end("<h3>Session effacée ✅ (" + n + " documents)</h3><p>Le service redémarre. Ouvrez /qr dans une minute.</p>");
+      } catch (e) {
+        console.error("Réinitialisation impossible :", e.message);
+        return res.end("<h3>Erreur : " + String(e.message).replace(/</g, "") + "</h3>");
+      }
+
+      try {
+        if (sock) await Promise.race([sock.logout(), new Promise(r => setTimeout(r, 5000))]);
+      } catch (e) {}
+      setTimeout(() => process.exit(1), 1000);
+      return;
+    }
+
     if (req.url.split("?")[0] === "/qr") {
       if (!dernierQR) {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
